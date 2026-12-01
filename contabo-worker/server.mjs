@@ -6218,12 +6218,15 @@ app.post('/fb-pool/health', auth(), async (req, res) => {
     // Geo databases disagree on proxy-vendor IP space (Cyberyozh ID static 31.59.98.3:
     // ipinfo says Kuala Lumpur, ip-api and proxycheck say Surabaya, AdsPower sets
     // Asia/Jakarta). Before refusing, ask a second database; accept if it matches.
+    // Must be an https endpoint: Chrome upgrades http:// navigations, and ip-api's
+    // https is paid-only, so it answered 403 with no countryCode and every probe failed.
     if (expect_country && String(expect_country).toUpperCase() !== String(proxy.exit_country).toUpperCase()) {
       try {
-        await page.goto('http://ip-api.com/json/?fields=countryCode,city', { waitUntil: 'domcontentloaded', timeout: 20000 });
+        await page.goto('https://ipwho.is/', { waitUntil: 'domcontentloaded', timeout: 20000 });
         const alt = JSON.parse(await page.evaluate(() => document.body?.innerText || '{}'));
-        proxy.alt_country = alt.countryCode || null;
+        proxy.alt_country = alt.country_code || null;
         proxy.alt_city = alt.city || null;
+        if (!proxy.alt_country) proxy.alt_error = String(alt.message || 'no country_code from ipwho.is').slice(0, 200);
       } catch (e) {
         proxy.alt_error = String(e?.message || e).slice(0, 200);
       }
