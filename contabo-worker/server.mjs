@@ -6546,6 +6546,7 @@ function _fbAuthorFromCardText(text) {
 function _fbAuthorUrl(raw) {
   try {
     const u = new URL(raw, 'https://www.facebook.com');
+    if (!/(^|\.)facebook\.com$/i.test(u.hostname)) return '';
     const g = u.pathname.match(/^\/groups\/[^/]+\/user\/(\d+)/);
     if (g) return `https://www.facebook.com/profile.php?id=${g[1]}`;
     const id = u.searchParams.get('id') || '';
@@ -6553,7 +6554,7 @@ function _fbAuthorUrl(raw) {
     const m = u.pathname.match(/^\/([A-Za-z0-9.]{5,50})\/?$/);
     const reserved = ['groups', 'watch', 'events', 'marketplace', 'photo', 'permalink.php', 'story.php',
       'hashtag', 'reel', 'pages', 'profile.php', 'people', 'share'];
-    if (m && !reserved.includes(m[1].toLowerCase())) return `https://www.facebook.com/${m[1]}`;
+    if (m && !/\.php$/i.test(m[1]) && !reserved.includes(m[1].toLowerCase())) return `https://www.facebook.com/${m[1]}`;
     return '';
   } catch (e) { return ''; }
 }
