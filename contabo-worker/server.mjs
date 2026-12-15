@@ -6538,6 +6538,26 @@ function _fbAuthorFromCardText(text) {
   return words.join(' ').slice(0, 80);
 }
 
+// The poster's profile link, from the same anchor the name comes from. Only a
+// real profile shape is kept: in a group FB links the author as
+// /groups/<gid>/user/<uid>/, which carries the numeric id. A first-match
+// anchor that is a post or group link returns ''. Read by GrowthOps'
+// fb_seen_posts -> Flywheel link layer (no extra page load).
+function _fbAuthorUrl(raw) {
+  try {
+    const u = new URL(raw, 'https://www.facebook.com');
+    if (!/(^|\.)facebook\.com$/i.test(u.hostname)) return '';
+    const g = u.pathname.match(/^\/groups\/[^/]+\/user\/(\d+)/);
+    if (g) return `https://www.facebook.com/profile.php?id=${g[1]}`;
+    const id = u.searchParams.get('id') || '';
+    if (u.pathname === '/profile.php' && /^\d+$/.test(id)) return `https://www.facebook.com/profile.php?id=${id}`;
+    const m = u.pathname.match(/^\/([A-Za-z0-9.]{5,50})\/?$/);
+    const reserved = ['groups', 'watch', 'events', 'marketplace', 'photo', 'permalink.php', 'story.php',
+      'hashtag', 'reel', 'pages', 'profile.php', 'people', 'share'];
+    if (m && !/\.php$/i.test(m[1]) && !reserved.includes(m[1].toLowerCase())) return `https://www.facebook.com/${m[1]}`;
+    return '';
+  } catch (e) { return ''; }
+}
 function _fbNormPermalink(raw, gid) {
   try {
     const u = new URL(raw, 'https://www.facebook.com');
@@ -6604,10 +6624,10 @@ async function _fbHarvestPosts(page, gid, max_posts, scroll_passes) {
     if (!perm || seen.has(perm)) continue;
     const author = await art.evaluate(e => {
       const a = e.querySelector('h2 a, h3 a, h4 a, strong a, span a[role="link"]');
-      return a ? (a.innerText || '').trim().slice(0, 80) : '';
-    }).catch(() => '');
+      return a ? { name: (a.innerText || '').trim().slice(0, 80), url: (a.href || '').slice(0, 400) } : { name: '', url: '' };
+    }).catch(() => ({ name: '', url: '' }));
     seen.add(perm);
-    out.push({ post_url: perm, post_text: text, post_author: author || _fbAuthorFromCardText(text) });
+    out.push({ post_url: perm, post_text: text, post_author: author.name || _fbAuthorFromCardText(text), author_url: _fbAuthorUrl(author.url) });
   }
 
   const pageLinks = await page.$$eval('a[href*="/posts/"], a[href*="/permalink/"]', els => els.length).catch(() => 0);
@@ -6706,8 +6726,8 @@ async function _fbSearchHarvest(page, gid, max_posts) {
     if (!text || text.length < 20) continue;
     const author = await art.evaluate(e => {
       const a = e.querySelector('h2 a, h3 a, h4 a, strong a, span a[role="link"]');
-      return a ? (a.innerText || '').trim().slice(0, 80) : '';
-    }).catch(() => '');
+      return a ? { name: (a.innerText || '').trim().slice(0, 80), url: (a.href || '').slice(0, 400) } : { name: '', url: '' };
+    }).catch(() => ({ name: '', url: '' }));
 
     // Permalink shapes in preference order. /commerce/listing/<id> is what a
     // buy/sell group's results actually carry -- without it every result in
@@ -6761,7 +6781,7 @@ async function _fbSearchHarvest(page, gid, max_posts) {
 
     if (!perm || seen.has(perm)) continue;
     seen.add(perm);
-    out.push({ post_url: perm, post_text: text, post_author: author || _fbAuthorFromCardText(text) });
+    out.push({ post_url: perm, post_text: text, post_author: author.name || _fbAuthorFromCardText(text), author_url: _fbAuthorUrl(author.url) });
   }
   return { posts: out, debug: { resultCards: count, attemptedClicks: debugClicks, pageUrl: (page.url() || '').slice(0, 140) } };
 }
