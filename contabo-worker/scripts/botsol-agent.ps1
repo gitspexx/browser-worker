@@ -120,6 +120,37 @@ $STALL_HARD_TICKS      = if ($cfg['STALL_HARD_TICKS']) { [int]$cfg['STALL_HARD_T
 
 Write-Log "tick start  dry_run=$DRY_RUN  auto_start_next=$AUTO_START_NEXT  auto_delete_current=$AUTO_DELETE_CURRENT  use_starter=$USE_STARTER  use_pruned=$USE_PRUNED  result_cap=$RESULT_CAP  keyword_limit=$KEYWORD_LIMIT  export_via_sqlite=$EXPORT_VIA_SQLITE"
 
+# ---------- Flywheel job requests (GrowthOps contract K5, botsol-requests.ps1) ----------
+# On only when FLYWHEEL_REQUESTS_URL (https base URL, e.g. https://growthops.spexx.cloud)
+# is set in orchestrator.env AND the key file holds the X-Botsol-Key. Off = the agent
+# behaves exactly as before: no calls, no request-first picking, no reports.
+$FW_KEY_FILE   = 'C:\worker\secrets\growthops-botsol.key'
+$FW_STATE_FILE = 'C:\worker\state\botsol-requests.json'
+$FW = $null
+if ($cfg['FLYWHEEL_REQUESTS_URL']) {
+    try {
+        $fwDir = if ($PSScriptRoot) { $PSScriptRoot } else { 'C:\worker\scripts' }
+        . (Join-Path $fwDir 'botsol-requests.ps1')
+        $FW = New-FwConfig -BaseUrl $cfg['FLYWHEEL_REQUESTS_URL'] -KeyFile $FW_KEY_FILE `
+            -StatePath $FW_STATE_FILE -KeywordsRoot $KEYWORDS_ROOT
+    } catch {
+        Write-Log "flywheel: off (botsol-requests.ps1 failed to load: $($_.Exception.Message))" 'warn'
+        $FW = $null
+    }
+}
+
+# Report the end of a job to GrowthOps when it was a Flywheel request (*_req-<id8>.txt);
+# a no-op for every other file and when the feature is off. Never throws.
+function Report-FlywheelResult {
+    param([string]$SourceFile, [string]$Status, [string]$Csv = '', [int]$Rows = -1, [string]$Reason = '')
+    if (-not $FW) { return }
+    try {
+        Complete-FwRequest -Fw $FW -SourceFile $SourceFile -Status $Status -Csv $Csv -Rows $Rows -Reason $Reason
+    } catch {
+        Write-Log "flywheel: report failed: $($_.Exception.Message)" 'warn'
+    }
+}
+
 # ---------- Slack helper ----------
 function Post-Slack {
     param([string]$Text)
@@ -335,6 +366,7 @@ function Abandon-CurrentRun {
     } catch {
         Write-Log "Abandon: failed to move skip file: $($_.Exception.Message)" 'warn'
     }
+    Report-FlywheelResult -SourceFile $srcFile -Status 'failed' -Reason $reason
     Clear-QueueState
 }
 
@@ -359,6 +391,16 @@ function Get-NextQueueItem {
     if (-not (Test-Path -LiteralPath $KEYWORDS_ROOT)) {
         Write-Log "keywords root missing: $KEYWORDS_ROOT" 'warn'
         return $null
+    }
+    # Flywheel requests (<category>_req-<id8>.txt in any country dir) run first, oldest
+    # first, whatever ONLY_COUNTRIES / COUNTRY_ROTATION say. Only while the feature is on.
+    if ($FW) {
+        try {
+            $req = Get-FwQueueItem -KeywordsRoot $KEYWORDS_ROOT
+            if ($req) { return $req }
+        } catch {
+            Write-Log "flywheel: request picker failed: $($_.Exception.Message)" 'warn'
+        }
     }
     $countries = Get-ChildItem -LiteralPath $KEYWORDS_ROOT -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notmatch '^[._]' } |
@@ -1125,6 +1167,17 @@ try {
     # retry_pending. Idempotent + safe to run every tick.
     Process-RetryRequests
 
+    # Flywheel job requests (GrowthOps K5): re-send saved reports, renew the running
+    # request's lease, take at most one new request (only while jobs auto-start).
+    # Never throws; bounded to ~20 s even when GrowthOps is down.
+    if ($FW) {
+        try {
+            Invoke-FwTick -Fw $FW -QueueState (Read-QueueState) -AllowNew ($AUTO_START_NEXT -and -not $DRY_RUN)
+        } catch {
+            Write-Log "flywheel: tick step failed: $($_.Exception.Message)" 'warn'
+        }
+    }
+
     # Clear any Crawler Complete / standard MessageBox popups (top-level OR child of
     # BotForm) that mask DONE phase. Done before phase detection so buttons reflect
     # the real state.
@@ -1388,6 +1441,7 @@ try {
                                 if (Test-Path $src) { Move-Item -LiteralPath $src -Destination (Join-Path $sk ([string]$state.current_source_file)) -Force }
                             } catch {}
                             Write-Log "HUNG: $hkey hung $att times -> moved to skipped/ (partial salvaged); queue will progress past it" 'warn'
+                            Report-FlywheelResult -SourceFile ([string]$state.current_source_file) -Status 'failed' -Reason "hung $att times (scraper stuck)"
                             Post-Slack (":no_entry: *BOTSOL GAVE UP ON* ``$hkey`` after $att hangs (partial leads salvaged + ingested). Moved to skipped so the queue continues. :point_right: restart BotsolApp -> click bot + Select to resume with the NEXT category.")
                         } else {
                             Write-Log "HUNG: $hkey attempt $att of 3 -> left PENDING for re-scrape after restart"
@@ -1506,6 +1560,11 @@ try {
                             } catch { }
                             Write-Log "HALT: $n consecutive zero-row crawls; AUTO_START_NEXT=false and $country/$srcFile left PENDING (not skipped). Screenshot the desktop - this is usually the Google consent wall." 'error'
                             Post-Slack ":octagonal_sign: BOTSOL HALTED after $n zero-row crawls (usually the Google consent wall). Queue preserved, $country/$srcFile still pending, AUTO_START_NEXT=false."
+                            # A Flywheel request is not left pending: its requester is told it
+                            # failed (they can ask again), so its file goes to skipped/.
+                            if ($FW -and (Get-FwRequestId8 $srcFile)) {
+                                Abandon-CurrentRun -country $country -srcFile $srcFile -reason 'zero rows (consent wall?)'
+                            }
                         } else {
                             Write-Log "zero-row crawl #$n for $country/$srcFile; leaving file PENDING and retrying (halts at 2)" 'warn'
                             Post-Slack ":warning: BOTSOL zero-row crawl #$n for $country/$srcFile - retrying, halts at 2"
@@ -1656,6 +1715,7 @@ try {
                     Write-Log "failed to move source .txt: $($_.Exception.Message)" 'warn'
                 }
             }
+            Report-FlywheelResult -SourceFile $srcFile -Status 'scraped' -Csv $outName -Rows $latestN
 
             # Completed cleanly -> clear any hang-attempt counter for this category.
             try {
@@ -1819,6 +1879,7 @@ try {
                         }
                         Write-Log "file-select failed $failCount consecutive times on $failKey -> moved to quarantine/ (queue continues with next file)" 'error'
                         Post-Slack (":rotating_light: *DANGER: BOTSOL QUARANTINED* ``$failKey`` after $failCount consecutive file-select failures. File moved to quarantine/; the queue continues with the next file. :point_right: inspect the file + BotsolApp dialogs on 66.70.134.73.")
+                        Report-FlywheelResult -SourceFile $next.FileName -Status 'failed' -Reason "file-select failed $failCount times"
                     } catch {
                         Write-Log "quarantine move failed for $failKey : $($_.Exception.Message)" 'error'
                     }
