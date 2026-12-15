@@ -1478,10 +1478,46 @@ try {
                             error  = "sqlite extract exit=$($proc.ExitCode)"
                         } | Out-Null
                     }
+                    # --- zero-yield circuit breaker ---------------------------------
+                    # A crawl that scraped nothing ("No data table with rows found") is
+                    # almost always an upstream block - in practice Google's consent
+                    # wall - and not a bad keyword file. Abandoning the file to skipped/
+                    # and letting AUTO_START_NEXT claim the next one burns the whole
+                    # queue: that destroyed 23 Bali files on 2026-12-01 and 28 more
+                    # overnight on 2026-12-03/04, with no alert either time. Retry once,
+                    # then halt and leave the queue intact.
+                    $zeroRows = $false
+                    try {
+                        $exTxt = Get-Content -LiteralPath $extractLog -Raw -ErrorAction SilentlyContinue
+                        if ($exTxt -match 'No data table with rows found') { $zeroRows = $true }
+                    } catch { }
+                    if ($zeroRows) {
+                        $cntFile = Join-Path $LOG_DIR 'zero-yield-count.txt'
+                        $n = 0
+                        try { $n = [int]((Get-Content -LiteralPath $cntFile -ErrorAction SilentlyContinue | Select-Object -First 1)) } catch { $n = 0 }
+                        $n++
+                        Set-Content -LiteralPath $cntFile -Value $n -Encoding ASCII
+                        if ($n -ge 2) {
+                            try {
+                                $envNew = Get-Content -LiteralPath $ENV_FILE | ForEach-Object {
+                                    if ($_ -match '^AUTO_START_NEXT=') { 'AUTO_START_NEXT=false' } else { $_ }
+                                }
+                                Set-Content -LiteralPath $ENV_FILE -Value $envNew -Encoding ASCII
+                            } catch { }
+                            Write-Log "HALT: $n consecutive zero-row crawls; AUTO_START_NEXT=false and $country/$srcFile left PENDING (not skipped). Screenshot the desktop - this is usually the Google consent wall." 'error'
+                            Post-Slack ":octagonal_sign: BOTSOL HALTED after $n zero-row crawls (usually the Google consent wall). Queue preserved, $country/$srcFile still pending, AUTO_START_NEXT=false."
+                        } else {
+                            Write-Log "zero-row crawl #$n for $country/$srcFile; leaving file PENDING and retrying (halts at 2)" 'warn'
+                            Post-Slack ":warning: BOTSOL zero-row crawl #$n for $country/$srcFile - retrying, halts at 2"
+                        }
+                        Clear-QueueState
+                        exit 0
+                    }
                     Post-Slack ":x: BOTSOL SQLITE EXTRACT FAILED for $country/$srcFile (exit=$($proc.ExitCode))"
                     Abandon-CurrentRun -country $country -srcFile $srcFile -reason "sqlite extract failed"
                     exit 0
                 }
+                try { Set-Content -LiteralPath (Join-Path $LOG_DIR 'zero-yield-count.txt') -Value 0 -Encoding ASCII } catch { }
                 Write-Log "SQLite extract complete; output at $outPath"
             } else {
                 # Legacy UI-driven Export path (kept for fallback/debug).
